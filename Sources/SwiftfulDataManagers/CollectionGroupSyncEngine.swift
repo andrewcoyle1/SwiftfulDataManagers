@@ -45,6 +45,10 @@ public final class CollectionGroupSyncEngine<T: DataSyncModelProtocol> {
     /// The current collection. Observable — SwiftUI views reading this will auto-update.
     public private(set) var currentCollection: [T] = []
 
+    /// Whether what was persisted has been read, so that an empty collection can be told from one not read yet.
+    /// Always true without local persistence, and unless `loadsOnInit` was false.
+    public private(set) var isLoaded = true
+
     /// The logger instance, accessible for domain-specific logging in consuming code.
     public let logger: (any DataSyncLogger)?
 
@@ -58,6 +62,9 @@ public final class CollectionGroupSyncEngine<T: DataSyncModelProtocol> {
     // MARK: - Private Properties
 
     private var listenerTask: Task<Void, Never>?
+    private var loadTask: Task<Void, Never>?
+    /// Counts `stopListening()`, so that a start still waiting for `load()` knows it was called off.
+    private var stopCount = 0
     /// Local saves, one after another: see `persist(_:)`.
     private var persistenceTask: Task<Void, Never>?
     /// Held by `startListening()` until the listener's first batch has been applied.
@@ -74,11 +81,15 @@ public final class CollectionGroupSyncEngine<T: DataSyncModelProtocol> {
     ///   - remote: The remote collection group service (e.g., FirebaseRemoteCollectionGroupService)
     ///   - managerKey: Unique key for local persistence paths and analytics event prefixes (e.g., "reviews", "comments")
     ///   - enableLocalPersistence: Whether to persist the collection locally via SwiftData. Default `true`.
+    ///   - loadsOnInit: Whether to read the persisted collection at once, on the main thread. Pass `false` to open
+    ///     nothing until `load()` or `startListening()`, which read it off the main thread; until then
+    ///     `currentCollection` is empty and `isLoaded` is false. Default `true`.
     ///   - logger: Optional logger for analytics events.
     public init(
         remote: any RemoteCollectionGroupService<T>,
         managerKey: String,
         enableLocalPersistence: Bool = true,
+        loadsOnInit: Bool = true,
         logger: (any DataSyncLogger)? = nil
     ) {
         self.remote = remote
@@ -91,10 +102,33 @@ public final class CollectionGroupSyncEngine<T: DataSyncModelProtocol> {
             self.local = persistence
 
             // Load cached collection from local storage
-            self.currentCollection = (try? persistence.getCollection(managerKey: managerKey)) ?? []
+            self.isLoaded = loadsOnInit
+            if loadsOnInit {
+                self.currentCollection = (try? persistence.getCollection(managerKey: managerKey)) ?? []
+            }
         } else {
             self.local = nil
         }
+    }
+
+    // MARK: - Loading
+
+    /// Reads the persisted collection, off the main thread. Only the first call does, and the rest wait for it.
+    /// `startListening()` calls this itself; call it earlier to show what was kept before the remote is asked.
+    public func load() async {
+        guard !isLoaded, let local else { return }
+        if let loadTask { return await loadTask.value }
+        let key = managerKey
+        let task = Task { @MainActor in
+            let kept = (try? await local.loadCollection(managerKey: key)) ?? []
+            // Cleared while it was being read.
+            guard !self.isLoaded else { return }
+            self.currentCollection = kept
+            self.isLoaded = true
+        }
+        loadTask = task
+        await task.value
+        loadTask = nil
     }
 
     // MARK: - Lifecycle
@@ -113,6 +147,10 @@ public final class CollectionGroupSyncEngine<T: DataSyncModelProtocol> {
     public func startListening(
         buildQuery: ((QueryBuilder) -> QueryBuilder)? = nil
     ) async {
+        let stopsBefore = stopCount
+        await load()
+        guard stopCount == stopsBefore else { return }
+
         let newQuery: QueryBuilder? = buildQuery.map { $0(QueryBuilder()) } ?? QueryBuilder()
 
         // If query hasn't changed and listener is already running, no-op
@@ -143,10 +181,12 @@ public final class CollectionGroupSyncEngine<T: DataSyncModelProtocol> {
     /// - Parameter clearCaches: If true (default), clears `currentCollection`. If false, only cancels the listeners.
     public func stopListening(clearCaches: Bool = true) {
         logger?.trackEvent(event: Event.listenerStopped(key: managerKey))
+        stopCount += 1
         stopListener()
 
         if clearCaches {
             currentCollection = []
+            isLoaded = true
 
             if enableLocalPersistence {
                 persist { local, key in try await local.saveCollection(managerKey: key, []) }

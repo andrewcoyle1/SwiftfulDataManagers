@@ -41,6 +41,13 @@ public protocol LocalCollectionPersistence<T>: Sendable {
     /// - Throws: Error if retrieval fails
     func getCollection(managerKey: String) throws -> [T]
 
+    /// Retrieve the cached collection without holding up the main thread. The default reads it there;
+    /// an implementation that can read elsewhere should.
+    /// - Parameter managerKey: The key identifying this manager
+    /// - Returns: The cached collection
+    /// - Throws: Error if retrieval fails
+    func loadCollection(managerKey: String) async throws -> [T]
+
     /// Save a single document to local storage
     /// - Parameters:
     ///   - managerKey: The key identifying this manager
@@ -80,6 +87,10 @@ public protocol LocalCollectionPersistence<T>: Sendable {
 }
 
 extension LocalCollectionPersistence {
+    public func loadCollection(managerKey: String) async throws -> [T] {
+        try getCollection(managerKey: managerKey)
+    }
+
     public func applyChanges(managerKey: String, _ changes: CollectionChanges<T>) async throws {
         if changes.isComplete {
             try await saveCollection(managerKey: managerKey, changes.upserted)

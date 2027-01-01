@@ -6,29 +6,47 @@
 //
 
 import Foundation
+import os
 import SwiftData
 
 @MainActor
 public final class SwiftDataCollectionPersistence<T: DataSyncModelProtocol>: LocalCollectionPersistence {
 
-    private let managerKey: String
-    private let container: ModelContainer
+    private let store: Store
 
     private var mainContext: ModelContext {
-        container.mainContext
+        store.container.mainContext
     }
 
+    /// Nothing is opened until something is read or written.
     public init(managerKey: String) {
-        self.managerKey = managerKey
-        // Each managerKey gets its own store file so collections of different types
-        // never share a container and getCollection cannot return cross-type entries.
-        let storeURL = Self.storeURL(for: managerKey)
-        let config = ModelConfiguration(managerKey, url: storeURL)
-        // swiftlint:disable:next force_try
-        self.container = try! ModelContainer(for: DocumentEntity.self, configurations: config)
+        self.store = Store(managerKey: managerKey)
     }
 
-    private static func storeURL(for managerKey: String) -> URL {
+    /// The store file, opened by whoever needs it first, on whichever thread that is.
+    private final class Store: Sendable {
+        private let managerKey: String
+        private let opened = OSAllocatedUnfairLock<ModelContainer?>(initialState: nil)
+
+        init(managerKey: String) {
+            self.managerKey = managerKey
+        }
+
+        var container: ModelContainer {
+            opened.withLock { opened in
+                if let opened { return opened }
+                // Each managerKey gets its own store file so collections of different types
+                // never share a container and getCollection cannot return cross-type entries.
+                let config = ModelConfiguration(managerKey, url: SwiftDataCollectionPersistence.storeURL(for: managerKey))
+                // swiftlint:disable:next force_try
+                let container = try! ModelContainer(for: DocumentEntity.self, configurations: config)
+                opened = container
+                return container
+            }
+        }
+    }
+
+    nonisolated private static func storeURL(for managerKey: String) -> URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let directory = appSupport.appendingPathComponent("SwiftfulDataManagers", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -41,44 +59,51 @@ public final class SwiftDataCollectionPersistence<T: DataSyncModelProtocol>: Loc
         return try entities.map { try $0.toDocument() }
     }
 
-    /// Save entire collection (runs on background thread for better performance)
-    /// Uses batch fetch optimization: deletes all and inserts new in one operation
-    nonisolated public func saveCollection(managerKey: String, _ collection: [T]) async throws {
-        // Create background context - this runs off the main actor
-        let backgroundContext = ModelContext(container)
+    /// Opens, reads and decodes off the main actor.
+    nonisolated public func loadCollection(managerKey: String) async throws -> [T] {
+        let backgroundContext = ModelContext(store.container)
+        return try backgroundContext.fetch(FetchDescriptor<DocumentEntity>()).map { try $0.toDocument() }
+    }
 
-        // Delete all existing
-        let descriptor = FetchDescriptor<DocumentEntity>()
-        let allEntities = (try? backgroundContext.fetch(descriptor)) ?? []
-        for entity in allEntities {
+    /// Save entire collection, off the main actor and in one save. Documents stored as they already are
+    /// are left alone: a listener's first batch is the whole collection, on every launch, and most of
+    /// it is what was kept from the last one.
+    nonisolated public func saveCollection(managerKey: String, _ collection: [T]) async throws {
+        let backgroundContext = ModelContext(store.container)
+        let stored = try backgroundContext.fetch(FetchDescriptor<DocumentEntity>())
+        var leftOver = Dictionary(stored.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+
+        for document in collection {
+            guard let entity = leftOver.removeValue(forKey: document.id) else {
+                backgroundContext.insert(try DocumentEntity.from(document))
+                continue
+            }
+            let data = try DocumentEntity.data(of: document)
+            guard entity.documentData != data else { continue }
+            entity.documentData = data
+            entity.dateModified = Date()
+        }
+        for entity in leftOver.values {
             backgroundContext.delete(entity)
         }
 
-        // Insert new collection
-        for document in collection {
-            let entity = try DocumentEntity.from(document)
-            backgroundContext.insert(entity)
-        }
-
-        // Single save for all operations
+        guard backgroundContext.hasChanges else { return }
         try backgroundContext.save()
     }
 
     /// One listener batch in one background save, off the main actor. Upserted documents replace
     /// their stored entities, which `@Attribute(.unique)` on `id` would otherwise reject.
     nonisolated public func applyChanges(managerKey: String, _ changes: CollectionChanges<T>) async throws {
-        let backgroundContext = ModelContext(container)
-
-        let replaced: [DocumentEntity]
         if changes.isComplete {
-            replaced = try backgroundContext.fetch(FetchDescriptor<DocumentEntity>())
-        } else {
-            let ids = changes.deletedIds + changes.upserted.map(\.id)
-            guard !ids.isEmpty else { return }
-            replaced = try backgroundContext.fetch(
-                FetchDescriptor<DocumentEntity>(predicate: #Predicate { ids.contains($0.id) })
-            )
+            try await saveCollection(managerKey: managerKey, changes.upserted)
+            return
         }
+        let ids = changes.deletedIds + changes.upserted.map(\.id)
+        guard !ids.isEmpty else { return }
+        let backgroundContext = ModelContext(store.container)
+        let replaced = try backgroundContext.fetch(
+            FetchDescriptor<DocumentEntity>(predicate: #Predicate { ids.contains($0.id) })
+        )
         for entity in replaced {
             backgroundContext.delete(entity)
         }

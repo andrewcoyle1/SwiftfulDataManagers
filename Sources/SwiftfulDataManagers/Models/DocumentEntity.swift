@@ -53,12 +53,18 @@ public final class DocumentEntity {
         return try JSONDecoder().decode(T.self, from: documentData)
     }
 
+    /// What is stored for a document. The keys are sorted, so the same document is always the same data.
+    static func data<T: DataSyncModelProtocol>(of document: T) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try encoder.encode(document)
+    }
+
     /// Create entity from public document model
     public static func from<T: DataSyncModelProtocol>(_ document: T) throws -> DocumentEntity {
-        let data = try JSONEncoder().encode(document)
         return DocumentEntity(
             id: document.id,
-            documentData: data,
+            documentData: try data(of: document),
             dateCreated: Date(),
             dateModified: Date()
         )
@@ -67,7 +73,7 @@ public final class DocumentEntity {
     /// Update this entity with values from document
     public func update<T: DataSyncModelProtocol>(from document: T) throws {
         self.id = document.id
-        self.documentData = try JSONEncoder().encode(document)
+        self.documentData = try Self.data(of: document)
         self.dateModified = Date()
     }
 }
