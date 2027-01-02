@@ -491,7 +491,14 @@ Collections are persisted via `SwiftDataCollectionPersistence` using a `ModelCon
 - All documents in the collection (via `DocumentEntity` model)
 - Pending writes queue (JSON file via FileManager)
 
-Collection saves run on a background thread for performance.
+Collection saves run on a background thread, and write only the documents that changed.
+
+By default an engine reads its collection when it is made, on the main thread. For a collection that grows for years, or an app that is not signed in yet, pass `loadsOnInit: false`: nothing is opened until `load()` or `startListening()`, and the reading happens off the main thread. `isLoaded` says when it is there.
+
+```swift
+let meals = CollectionSyncEngine<Meal>(remote: remote, managerKey: "meals", loadsOnInit: false)
+await meals.load() // what was kept, before the remote is asked
+```
 
 ### Pending Writes
 
